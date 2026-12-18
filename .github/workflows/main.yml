@@ -6,7 +6,7 @@ on:
 jobs:
   secure-rdp:
     runs-on: windows-latest
-    timeout-minutes: 3600
+    timeout-minutes: 360
 
     steps:
       - name: Configure Core RDP Settings
@@ -18,14 +18,23 @@ jobs:
                              -Name "UserAuthentication" -Value 0 -Force
           Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' `
                              -Name "SecurityLayer" -Value 0 -Force
-          # Remove any existing rule with the same name to avoid duplication
-          netsh advfirewall firewall delete rule name="RDP-Tailscale"
+
+          # Remove any existing rules with the same name to avoid duplication
+          netsh advfirewall firewall delete rule name="RDP-Tailscale" 2>$null
+          netsh advfirewall firewall delete rule name="MediaMTX-TCP" 2>$null
+          netsh advfirewall firewall delete rule name="MediaMTX-UDP" 2>$null
           
-          # For testing, allow any incoming connection on port 3389
+          # Allow incoming RDP (3389) and MediaMTX streaming (8554, 8889, 8890)
           netsh advfirewall firewall add rule name="RDP-Tailscale" `
             dir=in action=allow protocol=TCP localport=3389
-          # (Optional) Restart the Remote Desktop service to ensure changes take effect
+          netsh advfirewall firewall add rule name="MediaMTX-TCP" `
+            dir=in action=allow protocol=TCP localport=8554,8889
+          netsh advfirewall firewall add rule name="MediaMTX-UDP" `
+            dir=in action=allow protocol=UDP localport=8554,8890
+
+          # Restart the Remote Desktop service to ensure changes take effect
           Restart-Service -Name TermService -Force
+
       - name: Create RDP User with Secure Password
         run: |
           Add-Type -AssemblyName System.Security
@@ -53,6 +62,7 @@ jobs:
               Write-Error "User creation failed"
               exit 1
           }
+
       - name: Install Tailscale
         run: |
           $tsUrl = "https://pkgs.tailscale.com/stable/tailscale-setup-1.82.0-amd64.msi"
@@ -61,6 +71,22 @@ jobs:
           Invoke-WebRequest -Uri $tsUrl -OutFile $installerPath
           Start-Process msiexec.exe -ArgumentList "/i", "`"$installerPath`"", "/quiet", "/norestart" -Wait
           Remove-Item $installerPath -Force
+
+      - name: Install OBS Studio & MediaMTX
+        run: |
+          # Install OBS Studio (automatically registers OBS Virtual Camera)
+          choco install obs-studio -y --no-progress
+
+          # Download and extract MediaMTX v1.22.1
+          $mtxUrl = "https://github.com"
+          New-Item -ItemType Directory -Path "C:\mediamtx" -Force | Out-Null
+          Invoke-WebRequest -Uri $mtxUrl -OutFile "C:\mediamtx\mediamtx.zip"
+          Expand-Archive -Path "C:\mediamtx\mediamtx.zip" -DestinationPath "C:\mediamtx" -Force
+          Remove-Item "C:\mediamtx\mediamtx.zip" -Force
+
+          # Start MediaMTX in the background
+          Start-Process -FilePath "C:\mediamtx\mediamtx.exe" -WorkingDirectory "C:\mediamtx" -WindowStyle Hidden
+
       - name: Establish Tailscale Connection
         run: |
           # Bring up Tailscale with the provided auth key and set a unique hostname
@@ -92,16 +118,17 @@ jobs:
               exit 1
           }
           Write-Host "TCP connectivity successful!"
+
       - name: Maintain Connection
         run: |
           Write-Host "`n=== RDP ACCESS ==="
           Write-Host "Address: $env:TAILSCALE_IP"
-          Write-Host "Username: RDP"
-          Write-Host "Password: $(echo $env:RDP_CREDS)"
+          Write-Host "Credentials: $env:RDP_CREDS"
+          Write-Host "SRT Stream URL: srt://$($env:TAILSCALE_IP):8890?streamid=publish:cam&pkt_size=1316"
           Write-Host "==================`n"
           
-          # Keep runner active indefinitely (or until manually cancelled)
+          # Keep runner active (until timeout or manually cancelled)
           while ($true) {
-              Write-Host "[$(Get-Date)] RDP Active - Use Ctrl+C in workflow to terminate"
+              Write-Host "[$(Get-Date)] RDP Active - Cancel workflow in GitHub to terminate"
               Start-Sleep -Seconds 300
           }
